@@ -166,15 +166,30 @@ static void slope_table(unsigned char *out, int dpi)
 #define SHADING_BLOCK_DATA (42 * 12)
 #define SHADING_BLOCK 512
 
+#define FLASH_HEADER 0x20
+
 static int flash_read(unsigned char *out, int len, int dpi);
+
+/* AFE-Kalibrierung des Geraets (Upstream-Issue 5): Die ersten sechs 16-Bit-
+ * Woerter des Flash-Kopfes schreibt der Vendor-Treiber vor dem Shading-Upload
+ * in die AFE-Register 5, 6, 7 (Verstaerkung) und 2, 3, 4 (Offset).  Die
+ * Sequenz enthaelt dort die Werte des mitgeschnittenen Geraets; sie werden
+ * durch die dieses Geraets ersetzt.  Wort 6 ist die Aufloesung der Bank. */
+static const unsigned char afe_reg[6] = { 5, 6, 7, 2, 3, 4 };
+static unsigned afe_word[6];
+static int afe_valid;
 
 static int shading_from_flash(unsigned char *out, int len, int dpi, int pixels)
 {
   int data_len = pixels * 12;
-  unsigned char *flat = malloc(data_len);
-  if (!flat) return -1;
-  int r = flash_read(flat, data_len, dpi);
+  unsigned char *raw = malloc(FLASH_HEADER + data_len);
+  if (!raw) return -1;
+  int r = flash_read(raw, FLASH_HEADER + data_len, dpi);
   if (r == 0) {
+    const unsigned char *flat = raw + FLASH_HEADER;
+    for (int i = 0; i < 6; i++)
+      afe_word[i] = raw[2 * i] | raw[2 * i + 1] << 8;
+    afe_valid = (raw[12] | raw[13] << 8) == dpi;
     memset(out, 0, len);
     for (int src = 0, dst = 0; src < data_len && dst < len;
          src += SHADING_BLOCK_DATA, dst += SHADING_BLOCK) {
@@ -183,8 +198,24 @@ static int shading_from_flash(unsigned char *out, int len, int dpi, int pixels)
       memcpy(out + dst, flat + src, n);
     }
   }
-  free(flat);
+  free(raw);
   return r;
+}
+
+/* Kopie der sechs AFE-Schreibbefehle (je 51 reg 5d hi 5e lo) ab afe_off mit
+ * den Werten dieses Geraets.  0 = Sequenz passt nicht, Kopie nicht benutzen. */
+static int afe_patch(unsigned char *out, int afe_off)
+{
+  if (!afe_valid || afe_off <= 0) return 0;
+  memcpy(out, ep_payload + afe_off, 36);
+  for (int i = 0; i < 6; i++) {
+    unsigned char *w = out + 6 * i;
+    if (w[0] != 0x51 || w[1] != afe_reg[i] || w[2] != 0x5d || w[4] != 0x5e)
+      return 0;
+    w[3] = afe_word[i] >> 8;
+    w[5] = afe_word[i] & 0xff;
+  }
+  return 1;
 }
 
 static int flash_read(unsigned char *out, int len, int dpi)
@@ -193,7 +224,7 @@ static int flash_read(unsigned char *out, int len, int dpi)
   if (ctrl_out(0x8b, 0x07, &one, 1) != 1) return -1;      /* SPI freischalten */
   if (ctrl_out(0x8b, 0x09, zero4, 4) != 4) return -1;
 
-  unsigned addr = (dpi == 600 ? 0x30000u : 0x20000u) + 0x20;
+  unsigned addr = dpi == 600 ? 0x30000u : 0x20000u;       /* ab Kopf */
   unsigned char a[4] = { addr, addr >> 8, addr >> 16, addr >> 24 };
   if (ctrl_out(0x8b, 0x0b, a, 4) != 4) return -1;         /* Leseadresse */
 
@@ -267,6 +298,18 @@ static int run_sequence(unsigned char **raw, size_t *raw_len)
                          mode->pixels) < 0)
     goto fail;
 
+  /* Payload-Offset der AFE-Schreibbefehle vor dem Shading-Upload in
+   * ephoto_sequence.h (ep_seq300 bzw. ep_seq600). */
+  const int afe_off = mode->dpi == 600 ? 1546 : 691;
+  unsigned char afe[36];
+  int afe_ok = afe_patch(afe, afe_off);
+  if (afe_ok)
+    dbg("AFE from flash: gain %03x %03x %03x, offset %03x %03x %03x",
+        afe_word[0], afe_word[1], afe_word[2], afe_word[3], afe_word[4], afe_word[5]);
+  else
+    fprintf(stderr, "ephoto: AFE values not found in flash header, "
+            "using recorded values of another unit (highlights may clip)\n");
+
   /* Die mitgeschnittene Sequenz beschreibt nur die Scan-Slots 0-2.  Die
    * Schnellfahr-Slots 3 und 4 nutzt der Auswurf am Ende; stehen dort
    * uninitialisierte SRAM-Werte, faehrt der Motor mit zufaelligen
@@ -315,9 +358,13 @@ static int run_sequence(unsigned char **raw, size_t *raw_len)
     const ep_step *s = &mode->seq[i];
     if (s->op == OP_R && stop_now) { skipped++; continue; }
     switch (s->op) {
-    case OP_W:
-      if (ctrl_out(V_WREG, 0, ep_payload + s->off, s->len) != s->len) failed = 1;
+    case OP_W: {
+      const unsigned char *p = ep_payload + s->off;
+      if (afe_ok && s->off >= afe_off && s->off + s->len <= afe_off + 36)
+        p = afe + (s->off - afe_off);
+      if (ctrl_out(V_WREG, 0, p, s->len) != s->len) failed = 1;
       break;
+    }
     case OP_C:
       libusb_control_transfer(dev, REQ_OUT, s->a == 0x8c ? 0x0c : BREQ,
                               s->a, s->b, (unsigned char *)ep_payload + s->off,
